@@ -2,9 +2,7 @@
 #include "app_controller.h"
 #include "stm32g4xx_hal.h"
 #include <stdint.h>
-
-#define BENCH_SPIN_DURATION_MS  2000U
-#define BENCH_REDUCED_CMD       800
+#include <stdio.h>
 
 FDCAN_HandleTypeDef hfdcan1 = {0};
 UART_HandleTypeDef hlpuart1 = {0};
@@ -70,10 +68,26 @@ static void MX_FDCAN1_Init(void) {
   hfdcan1.Init.DataSyncJumpWidth = 2;
   hfdcan1.Init.DataTimeSeg1 = 14;
   hfdcan1.Init.DataTimeSeg2 = 2;
-  hfdcan1.Init.StdFiltersNbr = 0;
+  hfdcan1.Init.StdFiltersNbr = 1;
   hfdcan1.Init.ExtFiltersNbr = 0;
   hfdcan1.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
   if (HAL_FDCAN_Init(&hfdcan1) != HAL_OK) {
+    Error_Handler();
+  }
+}
+
+static void MX_FDCAN1_Filter_Init(void) {
+  FDCAN_FilterTypeDef filter = {0};
+  filter.IdType = FDCAN_STANDARD_ID;
+  filter.FilterIndex = 0U;
+  filter.FilterType = FDCAN_FILTER_RANGE;
+  filter.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+  filter.FilterID1 = 0x201U;
+  filter.FilterID2 = 0x204U;
+
+  if (HAL_FDCAN_ConfigFilter(&hfdcan1, &filter) != HAL_OK ||
+      HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,
+                                   FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) != HAL_OK) {
     Error_Handler();
   }
 }
@@ -116,6 +130,9 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef *hfdcan) {
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     GPIO_InitStruct.Alternate = GPIO_AF9_FDCAN1;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    HAL_NVIC_SetPriority(FDCAN1_IT0_IRQn, 1, 0);
+    HAL_NVIC_EnableIRQ(FDCAN1_IT0_IRQn);
   }
 }
 
@@ -154,6 +171,29 @@ void LPUART1_IRQHandler(void) {
   HAL_UART_IRQHandler(&hlpuart1);
 }
 
+void FDCAN1_IT0_IRQHandler(void) {
+  HAL_FDCAN_IRQHandler(&hfdcan1);
+}
+
+void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t flags) {
+  if (hfdcan == NULL || hfdcan->Instance != FDCAN1 ||
+      (flags & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == 0U) {
+    return;
+  }
+
+  FDCAN_RxHeaderTypeDef header;
+  uint8_t data[8];
+  while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0U) {
+    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &header, data) != HAL_OK) {
+      g_motor_can_rx_failures++;
+      break;
+    }
+    if (header.IdType == FDCAN_STANDARD_ID && header.DataLength == FDCAN_DLC_BYTES_8) {
+      SingleMotorTest_OnCanFeedback((uint16_t)header.Identifier, data, HAL_GetTick());
+    }
+  }
+}
+
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
   if (huart != NULL && huart->Instance == LPUART1) {
     SingleMotorTest_OnUartByte(g_uart_rx_byte);
@@ -166,7 +206,7 @@ static void MX_GPIO_Init(void) { /*armed session*/
 
   __HAL_RCC_GPIOC_CLK_ENABLE();
 
-  /* PC13 interlock input (pull-up; set active=1 when open/high if using NC-to-GND) */
+  /* PC13 interlock input. A closed normally-closed switch connects this pin to GND. */
   GPIO_InitStruct.Pin = GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
@@ -179,28 +219,59 @@ int main(void) {
   MX_GPIO_Init();
   MX_LPUART1_Init();
   MX_FDCAN1_Init();
+  MX_FDCAN1_Filter_Init();
 
   SingleMotorTest_Init(0U);
-  SingleMotorTest_SetRawCmd(BENCH_REDUCED_CMD);
 
-  (void)HAL_FDCAN_Start(&hfdcan1);
-  (void)HAL_UART_Receive_IT(&hlpuart1, &g_uart_rx_byte, 1U);
+  if (HAL_FDCAN_ActivateNotification(&hfdcan1,
+                                     FDCAN_IT_RX_FIFO0_NEW_MESSAGE,
+                                     0U) != HAL_OK ||
+      HAL_FDCAN_Start(&hfdcan1) != HAL_OK ||
+      HAL_UART_Receive_IT(&hlpuart1, &g_uart_rx_byte, 1U) != HAL_OK) {
+    Error_Handler();
+  }
 
-  uint32_t start_ms = HAL_GetTick();
-  uint32_t last_tick_ms = start_ms;
-  uint8_t spin_stopped = 0U;
+  const uint8_t ready[] = "Ready. W forward, S reverse, X/space stop.\r\n";
+  (void)HAL_UART_Transmit(&hlpuart1, (uint8_t *)ready, sizeof(ready) - 1U, 100U);
+  uint32_t last_telemetry_ms = HAL_GetTick();
 
   while (1) {
     uint32_t now_ms = HAL_GetTick();
-    if (now_ms != last_tick_ms) {
-      last_tick_ms = now_ms;
-      if ((spin_stopped == 0U) && ((now_ms - start_ms) >= BENCH_SPIN_DURATION_MS)) {
-        spin_stopped = 1U;
-        SingleMotorTest_SetRawCmd(0);
+    uint8_t interlock_open =
+        (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET) ? 1U : 0U;
+    SingleMotorTest_SetHwInterlock(interlock_open);
+    SingleMotorTest_Tick1ms(now_ms);
+
+    if ((uint32_t)(now_ms - last_telemetry_ms) >= 100U) {
+      char line[192];
+      int length;
+      uint32_t feedback_age_ms = g_motor_feedback.valid
+                                     ? now_ms - g_motor_feedback.last_update_ms
+                                     : 0U;
+      const char *feedback_status = !g_motor_feedback.valid
+                                        ? "WAIT"
+                                        : (feedback_age_ms > 500U ? "STALE" : "OK");
+      last_telemetry_ms = now_ms;
+      length = snprintf(line, sizeof(line),
+                        "t=%lu ms cmd=%d raw fb=%s age=%lu ms angle=%u rpm=%d current=%d mA temp=%u C interlock=%s can_tx_err=%lu can_rx_err=%lu\r\n",
+                        (unsigned long)now_ms,
+                        (int)g_motor_command_raw,
+                        feedback_status,
+                        (unsigned long)feedback_age_ms,
+                        (unsigned int)g_motor_feedback.encoder_angle,
+                        (int)g_motor_feedback.speed_rpm,
+                        (int)g_motor_feedback.current_raw,
+                        (unsigned int)g_motor_feedback.temperature_c,
+                        g_motor_interlock_active ? "OPEN" : "closed",
+                        (unsigned long)g_motor_can_tx_failures,
+                        (unsigned long)g_motor_can_rx_failures);
+      if (length > 0) {
+        uint16_t transmit_length = (length < (int)sizeof(line))
+                                       ? (uint16_t)length
+                                       : (uint16_t)(sizeof(line) - 1U);
+        (void)HAL_UART_Transmit(&hlpuart1, (uint8_t *)line,
+                                transmit_length, 100U);
       }
-      uint8_t trip = 0U;
-      SingleMotorTest_SetHwInterlock(trip);
-      SingleMotorTest_Tick1ms(now_ms);
     }
   }
 }
