@@ -11,8 +11,6 @@ This project controls one M2006 P36 motor through its C610 ESC. The STM32 sends 
 | CAN peripheral | FDCAN1, classic CAN, 1 Mbps |
 | CAN timing | Prescaler 10, segment 1 = 14, segment 2 = 2 |
 | FDCAN pins | PA11 RX, PA12 TX, AF9 |
-| UART | LPUART1, 115200 baud, 8 data bits, no parity, 1 stop bit |
-| UART pins | PB10 TX, PB11 RX, AF12 |
 | Motor command | Standard CAN ID `0x200`, motor ID 1 in the first 16-bit slot |
 | Motor feedback | Standard CAN ID `0x201` for motor ID 1 |
 | Interlock | PC13 with pull-up, normally closed switch to GND |
